@@ -242,27 +242,30 @@ function openItemDialog() {
 
 	dialog = new Dialog({
 		id: 'item_builder',
-		title: 'AI Item Builder',
+		title: 'AI Item Builder v7',
 		width: Math.min(720, window.innerWidth - 8),
 		form_first: true,
 		cancel_on_click_outside: false,
 		lines: [status],
 		form: {
+			main_tools: row(['Copy AI Prompt', 'Export .mcaddon'], i => {
+				if (i == 1) return run(exportAddon);
+				Clipbench.setText(AI_PROMPT);
+				Blockbench.showQuickMessage('AI prompt copied', 1500);
+			}),
 			paste_tools: row(['Paste', 'Paste & Build', 'Clear'], i => i == 2 ? setText('') : paste(i == 1)),
 			upload_tools: row(['Upload JSON File', 'Upload & Build'], i => upload(i == 1)),
 			spec: {type: 'textarea', label: 'Item JSON', full_width: true, value: last_text,
 				height: Math.round(Math.max(130, Math.min(340, window.innerHeight * (window.innerWidth < 720 ? 0.3 : 0.42))))},
-			check_tools: row(['Check', 'Copy Problems for AI', 'Copy AI Prompt'], i => {
+			check_tools: row(['Check', 'Copy Problems for AI'], i => {
 				if (i == 0) return check();
-				if (i == 2) Clipbench.setText(AI_PROMPT);
-				else if (check()) return Blockbench.showQuickMessage('No problems found', 1500);
+				if (check()) return Blockbench.showQuickMessage('No problems found', 1500);
 				else Clipbench.setText(`Fix this item JSON. Problem: ${status.textContent}\n\n${getText()}`);
 				Blockbench.showQuickMessage('Copied', 1500);
 			}),
 			preview_tools: row(['1st Person', '3rd Person', 'Hold on Player'], i => run(items => (
 				i == 2 ? holdOnPlayer(items[0]) : preview(items[0], i ? 'third' : 'first')
 			))),
-			export_tools: row(['Export .mcaddon'], () => run(exportAddon))
 		},
 		buttons: ['Build', 'dialog.cancel'],
 		onConfirm() {
@@ -279,5 +282,18 @@ BARS.defineActions(function() {
 		icon: 'colorize',
 		category: 'file',
 		click: openItemDialog
+	});
+	new Action('export_item_addon', {
+		name: 'Export Item Addon (.mcaddon)',
+		icon: 'extension',
+		category: 'file',
+		click() {
+			try {
+				exportAddon(normalizeItems(parseSpecText(last_text).spec));
+			} catch (err) {
+				console.error(err);
+				Blockbench.showQuickMessage(err.message, 5000);
+			}
+		}
 	});
 });

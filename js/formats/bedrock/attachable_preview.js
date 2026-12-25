@@ -357,6 +357,13 @@ BARS.defineActions(function() {
 
 			updateBase(this.value);
 
+			let hold_suffix = {attachable_first: 'first_person_hold', attachable_third: 'third_person_hold'}[this.value];
+			let hold = hold_suffix && Animation.all.find(a => a.name.endsWith(hold_suffix));
+			if (hold) {
+				hold.select();
+				Animator.preview();
+			}
+
 			if (this.value == 'attachable_first') {
 				centerCamera();
 			} else if (first_person_view_preview) {

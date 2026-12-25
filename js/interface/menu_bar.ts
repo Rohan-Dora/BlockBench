@@ -234,6 +234,7 @@ export const MenuBar = {
 				'export_blockmodel',
 				'export_bedrock',
 				'export_bedrock_pack',
+				'export_item_addon',
 				'export_entity',
 				'export_bedrock_voxel_shape',
 				'export_class_entity',
