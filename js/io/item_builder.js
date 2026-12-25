@@ -1,11 +1,12 @@
 // Item Builder: paste JSON -> 3D weapon/tool model, hold preview, .mcaddon export
-import {buildModelFromSpec} from './ai_builder';
-import {paintModel} from './item_painter';
+import {buildModelFromSpec, parseSpecText, readClipboardText} from './ai_builder';
+import {paintModel, paintIcon} from './item_painter';
+import {ModelLoader} from './model_loader';
 
 const BINDING = 'q.item_slot_to_bone_name(c.item_slot)';
 const HOLD = {
-	first: {rotation: [66, 60, -60], position: [3, 23, 4]},
-	third: {rotation: [90, 0, 0], position: [0.5, 22.5, -0.5]}
+	first: {rotation: [66, 60, -60], position: [3, 22, 4]},
+	third: {rotation: [90, 0, 0], position: [0.5, 21.5, -0.5]}
 };
 const STATS = {
 	sword: [7, 500], dagger: [5, 300], spear: [6, 400], hammer: [9, 700], staff: [3, 300],
@@ -91,24 +92,6 @@ function preview(item, view) {
 	Animator.preview();
 }
 
-// 16x16 inventory icon drawn from the side view of the cubes, tilted like vanilla tools
-function drawIcon(item) {
-	const cubes = item.spec.bones[0].cubes.filter(q => q.from && q.to);
-	const ys = cubes.flatMap(q => [q.from[1], q.to[1]]);
-	const low = Math.min(...ys), height = Math.max(...ys) - low;
-	const canvas = Object.assign(document.createElement('canvas'), {width: 16, height: 16});
-	const ctx = canvas.getContext('2d');
-	const scale = 20 / height;
-	ctx.translate(8, 8);
-	ctx.rotate(Math.PI / 4);
-	for (let q of cubes) {
-		ctx.fillStyle = typeof q.paint == 'string' ? q.paint : (q.paint && q.paint.default) || '#888888';
-		ctx.fillRect(q.from[2] * scale * 1.3, (height / 2 - (q.to[1] - low)) * scale,
-			(q.to[2] - q.from[2]) * scale * 1.3, (q.to[1] - q.from[1]) * scale);
-	}
-	return canvas.toDataURL().split(',')[1];
-}
-
 const J = o => JSON.stringify(o, null, 2);
 const uuid = () => crypto.randomUUID();
 
@@ -155,7 +138,7 @@ function exportAddon(items) {
 		const geo = Formats.bedrock.codec.compile();
 		RP.file(`models/entity/${item.id}.geo.json`, typeof geo == 'string' ? geo : J(geo));
 		RP.file(`textures/models/${item.id}.png`, item.png, {base64: true});
-		RP.file(`textures/items/${item.id}.png`, drawIcon(item), {base64: true});
+		RP.file(`textures/items/${item.id}.png`, paintIcon(item), {base64: true});
 		RP.file(`animations/${item.id}.animation.json`, J(holdAnimations(item)));
 		RP.file(`attachables/${item.id}.attachable.json`, J(attachable(item)));
 		BP.file(`items/${item.id}.item.json`, J(behaviorItem(item)));
@@ -178,43 +161,123 @@ function exportAddon(items) {
 	}));
 }
 
-const EXAMPLE = J({namespace: 'myaddon', items: [
-	{id: 'ruby_sword', kind: 'sword', colors: {main: '#e0245e', tip: '#ffd1e8', accent: '#f5c542'}, detail: 2, damage: 9},
-	{id: 'ruby_pickaxe', kind: 'pickaxe', colors: {main: '#e0245e'}}
-]});
+// one JSON builds every item: models, textures, icons, hold animations and the addon
+const EXAMPLE = J({namespace: 'myaddon', items: Object.keys(STATS).map(kind => (
+	{id: `ruby_${kind}`, kind, colors: {main: '#e0245e', tip: '#ff9ac0', accent: '#f5c542'}}
+))});
 let last_text = EXAMPLE;
+
+const AI_PROMPT = `Reply with only JSON for a Minecraft Bedrock item builder:
+{"namespace": "myaddon", "items": [{"id": "frost_sword", "kind": "sword", "damage": 8, "durability": 500, "detail": 2,
+"colors": {"main": "#1f6fd6", "tip": "#9ff3ff", "handle": "#6b4423", "accent": "#c9a227", "gem": "#e0245e"}}]}
+kind: ${Object.keys(STATS).join(', ')}. detail: 1, 2 or 4.
+Own 2D icon: "icon": {"palette": {"a": "#ff0000"}, "rows": [16 strings of 16 chars, "." = empty]}.
+Own model texture: "texture": {"palette": {"a": "#ffffff"}, "blade": {"east": ["a..", ".a."], "west": ["a.."]}}. Keys are cube names, faces are north, south, east, west, up, down or all; rows repeat, "." keeps auto shading.
+For a custom shape add "cubes" (or "extra_cubes"): [{"name": "blade", "from": [-0.5, 6, -2], "to": [0.5, 20, 2], "paint": "#cccccc", "material": "metal"}].
+Y is up, the hand grips around y = 1, keep X centred, use whole number sizes. material: metal, wood, leather, gem.`;
+
+// Loads Blockbench's Bedrock player, puts the item in its right hand and plays the hold pose
+async function holdOnPlayer(item) {
+	openItem(item);
+	await ModelLoader.loaders.bedrock_player_model.onStart();
+	Modes.options.animate.select();
+	const anim = Animation.all.find(a => a.name.endsWith('third_person_hold'));
+	if (anim) anim.select();
+	Canvas.updateAllBones();
+	Animator.preview();
+}
+
+function openItemDialog() {
+	let dialog;
+	const status = document.createElement('div');
+	status.className = 'ai_builder_status';
+	const getText = () => String(dialog.getFormResult().spec || '');
+	function show(lines, type) {
+		status.innerHTML = '';
+		for (let text of lines) {
+			const line = document.createElement('div');
+			line.className = 'ai_builder_status_line ' + type;
+			line.textContent = text;
+			status.append(line);
+		}
+	}
+	// Returns the items, or null after showing the problem
+	function check() {
+		last_text = getText();
+		try {
+			const items = normalizeItems(parseSpecText(last_text).spec);
+			const cubes = items.reduce((n, item) => n + buildModelFromSpec(item.spec, undefined, {dry: true}).stats.cubes, 0);
+			show([`\u2714 Ready: ${items.length} item(s), ${cubes} cubes`], 'ok');
+			return items;
+		} catch (err) {
+			show(['\u2716 ' + err.message], 'error');
+			return null;
+		}
+	}
+	function setText(text) {
+		dialog.setFormValues({spec: text}, false);
+		return check();
+	}
+	function run(action) {
+		const items = check();
+		if (!items) return false;
+		dialog.hide();
+		Promise.resolve().then(() => action(items)).catch(err => {
+			console.error(err);
+			if (err) Blockbench.showQuickMessage(err.message, 5000);
+		});
+	}
+	const build = items => openItem(items[0]);
+	async function paste(and_build) {
+		const text = await readClipboardText();
+		if (!text) return Blockbench.showQuickMessage('Long-press the box and choose Paste', 3000);
+		if (setText(text) && and_build) run(build);
+	}
+	function upload(and_build) {
+		Blockbench.import({extensions: ['json', 'txt'], type: 'Item JSON', readtype: 'text'}, files => {
+			if (setText(String(files[0].content)) && and_build) run(build);
+		});
+	}
+	const row = (buttons, click) => ({type: 'buttons', buttons, click});
+
+	dialog = new Dialog({
+		id: 'item_builder',
+		title: 'AI Item Builder',
+		width: Math.min(720, window.innerWidth - 8),
+		form_first: true,
+		cancel_on_click_outside: false,
+		lines: [status],
+		form: {
+			paste_tools: row(['Paste', 'Paste & Build', 'Clear'], i => i == 2 ? setText('') : paste(i == 1)),
+			upload_tools: row(['Upload JSON File', 'Upload & Build'], i => upload(i == 1)),
+			spec: {type: 'textarea', label: 'Item JSON', full_width: true, value: last_text,
+				height: Math.round(Math.max(130, Math.min(340, window.innerHeight * (window.innerWidth < 720 ? 0.3 : 0.42))))},
+			check_tools: row(['Check', 'Copy Problems for AI', 'Copy AI Prompt'], i => {
+				if (i == 0) return check();
+				if (i == 2) Clipbench.setText(AI_PROMPT);
+				else if (check()) return Blockbench.showQuickMessage('No problems found', 1500);
+				else Clipbench.setText(`Fix this item JSON. Problem: ${status.textContent}\n\n${getText()}`);
+				Blockbench.showQuickMessage('Copied', 1500);
+			}),
+			preview_tools: row(['1st Person', '3rd Person', 'Hold on Player'], i => run(items => (
+				i == 2 ? holdOnPlayer(items[0]) : preview(items[0], i ? 'third' : 'first')
+			))),
+			export_tools: row(['Export .mcaddon'], () => run(exportAddon))
+		},
+		buttons: ['Build', 'dialog.cancel'],
+		onConfirm() {
+			if (run(build) === false) return false;
+		}
+	});
+	dialog.show();
+	check();
+}
 
 BARS.defineActions(function() {
 	new Action('item_builder', {
 		name: 'AI Item Builder (Weapons & Tools)',
 		icon: 'colorize',
 		category: 'file',
-		click() {
-			const dialog = new Dialog({
-				id: 'item_builder',
-				title: 'AI Item Builder',
-				form: {
-					spec: {type: 'textarea', label: 'Item JSON', value: last_text, height: 260},
-					info: {type: 'info', text: 'kind: ' + Object.keys(STATS).join(', ') + '. Preview shows the first item in the list.'}
-				},
-				buttons: ['1st Person', '3rd Person', 'Export .mcaddon', 'dialog.cancel'],
-				cancelIndex: 3,
-				onButton(index) {
-					if (index == 3) return;
-					try {
-						last_text = dialog.getFormResult().spec;
-						const items = normalizeItems(JSON.parse(last_text));
-						items.forEach(item => buildModelFromSpec(item.spec, undefined, {dry: true}));
-						if (index == 2) exportAddon(items);
-						else preview(items[0], index == 0 ? 'first' : 'third');
-					} catch (err) {
-						console.error(err);
-						Blockbench.showQuickMessage(err.message, 5000);
-						return false;
-					}
-				}
-			});
-			dialog.show();
-		}
+		click: openItemDialog
 	});
 });

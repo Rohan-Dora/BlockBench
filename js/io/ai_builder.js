@@ -953,7 +953,7 @@ export const AI_PROMPT = [
 	'',
 ].join('\n');
 
-async function readClipboardText() {
+export async function readClipboardText() {
 	try {
 		if (typeof isApp !== 'undefined' && isApp && typeof clipboard !== 'undefined' && clipboard.readText) {
 			return clipboard.readText();
