@@ -186,6 +186,7 @@ export const MenuBar = {
 			},
 			'open_model',
 			'ai_builder',
+			'ai_skin_builder',
 			'item_builder',
 			'open_from_link',
 			'new_window',
