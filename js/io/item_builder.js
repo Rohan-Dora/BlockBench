@@ -572,13 +572,127 @@ Custom animations ("animations"): key becomes animation.<id>.<key>. Each entry s
 Put several objects in "items" to get several items in one addon.
 Y is up, the hand grips around y = 1, keep X centred, use whole number sizes. material: metal, wood, leather, gem.`;
 
-// Loads Blockbench's Bedrock player, puts the item in its right hand and plays the hold pose
-async function holdOnPlayer(item) {
+// Preview-only player rightArm animation so Hold/Play on Player looks like a real player animation
+export function buildPlayerPreviewAnim(action, length = 0.35) {
+	const d = Math.max(0.2, Number(length) || 0.35);
+	const kind = String(action || '').toLowerCase();
+	let rotation;
+	if (kind.includes('attack')) {
+		rotation = keys([
+			[0, [0, 0, 0]],
+			[d * 0.28, [-95, 18, 0]],
+			[d * 0.62, [-20, -18, 0]],
+			[d, [0, 0, 0]]
+		]);
+	} else if (kind.includes('use')) {
+		rotation = keys([
+			[0, [0, 0, 0]],
+			[d * 0.22, [-72, 10, -8]],
+			[d * 0.55, [-78, 12, -4]],
+			[d * 0.8, [-80, 12, -10]],
+			[d * 0.9, [-36, 0, 0]],
+			[d, [0, 0, 0]]
+		]);
+	} else if (kind.includes('equip')) {
+		rotation = keys([[0, [42, 0, 0]], [d * 0.7, [-8, 0, 0]], [d, [0, 0, 0]]]);
+	} else if (kind.includes('out')) {
+		rotation = keys([[0, [0, 0, 0]], [d * 0.3, [-8, 0, 0]], [d, [42, 0, 0]]]);
+	} else {
+		rotation = keys([[0, [-12, 0, 0]], [d, [-12, 0, 0]]]);
+	}
+	return {
+		format_version: '1.8.0',
+		animations: {
+			'animation.player.preview_action': {
+				loop: kind === 'idle' || kind.includes('spin') ? true : 'hold_on_last_frame',
+				animation_length: d,
+				bones: {rightArm: {rotation}}
+			}
+		}
+	};
+}
+
+// Merge one or more uploaded JSON files into a single validated spec without internal metadata
+export function mergeUploadedFiles(files) {
+	if (!Array.isArray(files) || !files.length) return {text: '', items: [], errors: ['No files selected']};
+	if (files.length === 1) {
+		const rawText = String(files[0].content);
+		const name = files[0].name || files[0].path || 'file 1';
+		try {
+			const items = normalizeItems(parseSpecText(rawText).spec);
+			return {text: rawText, items, errors: []};
+		} catch (err) {
+			return {text: rawText, items: [], errors: [`${name}: ${err.message}`]};
+		}
+	}
+	const mergedRaw = [];
+	const allItems = [];
+	const errors = [];
+	let firstNs = null;
+	for (let i = 0; i < files.length; i++) {
+		const file = files[i];
+		const label = file.name || file.path || `file ${i + 1}`;
+		try {
+			const raw = parseSpecText(String(file.content)).spec;
+			const normalized = normalizeItems(raw);
+			const rawList = Array.isArray(raw) ? raw : raw.items || [raw];
+			const fileNs = !Array.isArray(raw) && raw.namespace ? raw.namespace : undefined;
+			if (!firstNs && fileNs) firstNs = fileNs;
+			rawList.forEach((rawIt, idx) => {
+				const ns = rawIt.namespace || fileNs || normalized[idx]?.namespace;
+				mergedRaw.push(ns ? {...rawIt, namespace: ns} : rawIt);
+			});
+			allItems.push(...normalized);
+		} catch (err) {
+			errors.push(`${label}: ${err.message}`);
+		}
+	}
+	const text = mergedRaw.length ? J({namespace: firstNs || 'custom', items: mergedRaw}) : '';
+	return {text, items: allItems, errors};
+}
+
+// Loads Blockbench's Bedrock player, puts the item in its right hand and plays hold + optional action + arm motion
+async function holdOnPlayer(item, view = 'third', action, rawKey) {
 	openItem(item);
 	await ModelLoader.loaders.bedrock_player_model.onStart();
 	Modes.options.animate.select();
-	const anim = Animation.all.find(a => a.name.endsWith('third_person_hold'));
-	if (anim) anim.select();
+	const select = BarItems.bedrock_animation_mode;
+	if (select) {
+		select.set('attachable_' + view);
+		select.onChange.call(select);
+	}
+	const holdSuffix = view === 'first' ? 'first_person_hold' : 'third_person_hold';
+	const hold = Animation.all.find(a => a.name.endsWith(holdSuffix));
+	if (hold) {
+		hold.select();
+		hold.playing = true;
+	}
+	let extra = null;
+	if (action || rawKey) {
+		const preferThird = view === 'third' && rawKey && rawKey.endsWith('_first') ? rawKey.replace(/_first$/, '_third') : null;
+		const candidates = [preferThird, rawKey, action && `${action}_${view}`, action && `${action}_first`, action].filter(Boolean);
+		for (let target of candidates) {
+			extra = Animation.all.find(a => a.name.endsWith(`.${target}`));
+			if (extra) break;
+		}
+		if (extra) {
+			// Inject preview-only rightArm swing/raise animation alongside the weapon animation
+			const playerAnimJson = buildPlayerPreviewAnim(action || rawKey, extra.length || 0.35);
+			AnimationCodec.codecs.bedrock.loadFile({path: '', json: playerAnimJson});
+			const playerAnim = Animation.all.find(a => a.name === 'animation.player.preview_action');
+			if (playerAnim) {
+				if (typeof playerAnim.setScopeFromAnimators === 'function') playerAnim.setScopeFromAnimators();
+				playerAnim.playing = true;
+			}
+			extra.select();
+			extra.playing = true;
+			Timeline.setTime(0);
+			Timeline.start();
+			Blockbench.showQuickMessage(`Player preview: ${extra.name.split('.').pop()}`, 2500);
+		} else {
+			Blockbench.showQuickMessage(`This item has no "${rawKey || action}" animation`, 3000);
+		}
+	}
 	Canvas.updateAllBones();
 	Animator.preview();
 }
@@ -626,6 +740,11 @@ function openItemDialog() {
 	}
 	const current = items => items[selected % items.length];
 	const build = items => openItem(current(items));
+	// Opens every item in its own separate tab, identical to building one by one
+	function buildAll(items) {
+		for (let item of items) openItem(item);
+		Blockbench.showQuickMessage(`Built ${items.length} item(s) in separate tabs`, 2500);
+	}
 	function change(step) {
 		const items = check();
 		if (!items) return;
@@ -638,22 +757,50 @@ function openItemDialog() {
 		if (setText(text) && and_build) run(build);
 	}
 	function upload(and_build) {
-		Blockbench.import({extensions: ['json', 'txt'], type: 'Item JSON', readtype: 'text'}, files => {
-			if (setText(String(files[0].content)) && and_build) run(build);
+		Blockbench.import({extensions: ['json', 'txt'], type: 'Item JSON', readtype: 'text', multiple: true}, files => {
+			if (!files || !files.length) return;
+			const merged = mergeUploadedFiles(files);
+			if (merged.text) {
+				dialog.setFormValues({spec: merged.text}, false);
+				last_text = merged.text;
+			}
+			if (merged.errors.length) {
+				const lines = merged.errors.map(e => '\u2716 ' + e);
+				if (merged.items.length) lines.unshift(`Loaded ${merged.items.length} valid item(s) from remaining file(s):`);
+				show(lines, 'error');
+				return;
+			}
+			selected = 0;
+			selected_anim = 0;
+			const checked = check();
+			if (checked && and_build) {
+				if (files.length > 1 || checked.length > 1) run(buildAll);
+				else run(build);
+			}
 		});
 	}
-	function previewCustom(item, step = 0) {
+	function pickCustomAnim(item, step = 0) {
 		const list = item.custom_animations || [];
-		if (!list.length) return Blockbench.showQuickMessage('No custom "animations" in this item JSON', 3000);
+		if (!list.length) {
+			Blockbench.showQuickMessage('No custom "animations" in this item JSON', 3000);
+			return null;
+		}
 		selected_anim = (selected_anim % list.length + step + list.length) % list.length;
-		const ca = list[selected_anim];
-		preview(item, ca.view === 'third' ? 'third' : 'first', ca.key, ca.key);
+		return list[selected_anim];
+	}
+	function previewCustom(item, step = 0) {
+		const ca = pickCustomAnim(item, step);
+		if (ca) preview(item, ca.view === 'third' ? 'third' : 'first', ca.key, ca.key);
+	}
+	function playerCustom(item, step = 0) {
+		const ca = pickCustomAnim(item, step);
+		if (ca) return holdOnPlayer(item, 'third', ca.key, ca.key);
 	}
 	const row = (buttons, click) => ({type: 'buttons', buttons, click});
 
 	dialog = new Dialog({
 		id: 'item_builder',
-		title: 'AI Item Builder v9',
+		title: 'AI Item Builder v10',
 		width: Math.min(720, window.innerWidth - 8),
 		form_first: true,
 		cancel_on_click_outside: false,
@@ -665,7 +812,7 @@ function openItemDialog() {
 				Blockbench.showQuickMessage('AI prompt copied', 1500);
 			}),
 			paste_tools: row(['Paste', 'Paste & Build', 'Clear'], i => i == 2 ? setText('') : paste(i == 1)),
-			upload_tools: row(['Upload JSON File', 'Upload & Build'], i => upload(i == 1)),
+			upload_tools: row(['Upload JSON(s)', 'Upload & Build All'], i => upload(i == 1)),
 			spec: {type: 'textarea', label: 'Item JSON', full_width: true, value: last_text,
 				height: Math.round(Math.max(130, Math.min(340, window.innerHeight * (window.innerWidth < 720 ? 0.3 : 0.42))))},
 			check_tools: row(['Check', 'Copy Problems for AI'], i => {
@@ -674,7 +821,7 @@ function openItemDialog() {
 				else Clipbench.setText(`Fix this item JSON. Problem: ${status.textContent}\n\n${getText()}`);
 				Blockbench.showQuickMessage('Copied', 1500);
 			}),
-			item_tools: row(['\u25c0 Previous Item', 'Next Item \u25b6'], i => change(i ? 1 : -1)),
+			item_tools: row(['\u25c0 Prev', 'Next \u25b6', 'Build All Tabs'], i => i == 2 ? run(buildAll) : change(i ? 1 : -1)),
 			preview_tools: row(['1st Person', '3rd Person', 'Hold on Player'], i => run(items => (
 				i == 2 ? holdOnPlayer(current(items)) : preview(current(items), i ? 'third' : 'first')
 			))),
@@ -686,6 +833,13 @@ function openItemDialog() {
 			custom_anim_tools: row(['\u25c0 Anim', 'Play Custom Anim', 'Anim \u25b6'], i => run(items => (
 				previewCustom(current(items), i == 0 ? -1 : i == 2 ? 1 : 0)
 			))),
+			player_anim_tools: row(['Player: Equip', 'Player: Out', 'Player: Use', 'Player: Anim'], i => run(items => {
+				const it = current(items);
+				if (i == 0) return holdOnPlayer(it, 'first', 'equip');
+				if (i == 1) return holdOnPlayer(it, 'first', 'out');
+				if (i == 2) return holdOnPlayer(it, 'third', 'use');
+				return playerCustom(it, 0);
+			})),
 		},
 		buttons: ['Build', 'dialog.cancel'],
 		onConfirm() {
