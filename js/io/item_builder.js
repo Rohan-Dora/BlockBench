@@ -6,7 +6,7 @@ import {ModelLoader} from './model_loader';
 const BINDING = 'q.item_slot_to_bone_name(c.item_slot)';
 const HOLD = {
 	first: {rotation: [66, 60, -60], position: [3, 22, 4]},
-	third: {rotation: [90, 0, 0], position: [0.5, 21.5, -0.5]}
+	third: {rotation: [90, 0, 0], position: [0.5, 22, -0.5]}
 };
 const STATS = {
 	sword: [7, 500], dagger: [5, 300], spear: [6, 400], hammer: [9, 700], staff: [3, 300],
@@ -281,16 +281,16 @@ export function normalizeItems(data) {
 	});
 }
 
-// Screen "down" for the first person hold bone, as a Blockbench position keyframe
-const DOWN = [0.64, 0.6, 0.48];
+// Exact screen "down" for attachable_first (Euler(-95, 45, 115, 'ZYX') + camera [0,19,-40]->[0,16,0])
+const DOWN = [0.59, 0.65, 0.48];
 const drop = n => DOWN.map(v => Math.round(v * n * 100) / 100);
 const keys = list => Object.fromEntries(list.map(([t, v]) => [t.toFixed(2), v]));
 // Equip and Out (opposite of Equip) are on unless set to false. Use (cast) only when the item has "use"
-const equipOf = item => item.equip !== false && {time: 0.35, drop: 14, ...(isPlainObject(item.equip) ? item.equip : {})};
+const equipOf = item => item.equip !== false && {time: 0.35, drop: 26, ...(isPlainObject(item.equip) ? item.equip : {})};
 export const outOf = item => {
 	if (item.out === false) return false;
 	if (item.out === undefined) return equipOf(item);
-	const base = equipOf(item) || {time: 0.35, drop: 14};
+	const base = equipOf(item) || {time: 0.35, drop: 26};
 	return {...base, ...(isPlainObject(item.out) ? item.out : {})};
 };
 const useOf = item => item.use && {duration: 1.2, animation: 'bow', slowdown: 0.35, ...item.use};
@@ -314,14 +314,14 @@ export function extraAnimations(item) {
 	}
 	if (use) {
 		const d = use.duration;
-		// raise, charge with a growing shake, then push forward
+		// screen-aligned raise, charge tremor, then push forward toward crosshair (+X rotates tip forward in 1st person)
 		animations[`animation.${item.id}.use_first`] = {loop: 'hold_on_last_frame', animation_length: d, bones: {root_item: {
-			position: keys([[0, [0, 0, 0]], [d * 0.2, drop(-3)], [d * 0.8, drop(-3.5)], [d * 0.9, drop(-1)], [d, [0, 0, 0]]]),
-			rotation: keys([[0, [0, 0, 0]], [d * 0.2, [-10, 0, 0]], [d * 0.35, [-10, 0, 4]], [d * 0.5, [-10, 0, -5]],
-				[d * 0.65, [-12, 0, 6]], [d * 0.8, [-14, 0, -7]], [d * 0.9, [18, 0, 0]], [d, [0, 0, 0]]])
+			position: keys([[0, [0, 0, 0]], [d * 0.2, drop(-3)], [d * 0.8, drop(-3.5)], [d * 0.9, [2.8, -4.0, -2.0]], [d, [0, 0, 0]]]),
+			rotation: keys([[0, [0, 0, 0]], [d * 0.2, [-12, 0, 0]], [d * 0.35, [-12, 4, 0]], [d * 0.5, [-12, -5, 0]],
+				[d * 0.65, [-14, 6, 0]], [d * 0.8, [-16, -7, 0]], [d * 0.9, [32, -8, 0]], [d, [0, 0, 0]]])
 		}}};
 		animations[`animation.${item.id}.use_third`] = {loop: 'hold_on_last_frame', animation_length: d, bones: {root_item: {
-			rotation: keys([[0, [0, 0, 0]], [d * 0.25, [-35, 0, 0]], [d * 0.5, [-35, 0, 8]], [d * 0.75, [-35, 0, -8]], [d * 0.9, [20, 0, 0]], [d, [0, 0, 0]]])
+			rotation: keys([[0, [0, 0, 0]], [d * 0.25, [-42, 0, 0]], [d * 0.5, [-42, 8, 0]], [d * 0.75, [-44, -8, 0]], [d * 0.9, [34, 0, 0]], [d, [0, 0, 0]]])
 		}}};
 	}
 	for (let ca of (item.custom_animations || parseCustomAnimations(item))) {
@@ -547,7 +547,7 @@ let selected_anim = 0;
 const AI_PROMPT = `Reply with only JSON for a Minecraft Bedrock item builder:
 {"namespace": "myaddon", "items": [{"id": "frost_sword", "kind": "sword", "damage": 8, "durability": 500, "detail": 2,
 "colors": {"main": "#1f6fd6", "tip": "#9ff3ff", "handle": "#6b4423", "accent": "#c9a227", "gem": "#e0245e"},
-"equip": {"time": 0.35, "drop": 14}, "out": {"time": 0.35, "drop": 14},
+"equip": {"time": 0.35, "drop": 26}, "out": {"time": 0.35, "drop": 26},
 "use": {"duration": 1.2, "animation": "bow", "slowdown": 0.35},
 "animations": {
   "attack_first": {"view": "first", "when": "variable.attack_time > 0.0", "loop": false, "length": 0.3, "blend_transition": 0.05,
@@ -561,8 +561,8 @@ Own model texture: "texture": {"palette": {"a": "#ffffff"}, "blade": {"east": ["
 Custom shape: "cubes" (replaces template) or "extra_cubes" (adds to template): [{"name": "blade", "from": [-0.5, 6, -2], "to": [0.5, 20, 2], "paint": "#cccccc", "material": "metal"}].
 Moving sub-parts: add "bones": [{"name": "orb", "pivot": [0, 27, 0], "cubes": [...], "children": [...]}] (child bones under "root_item"; animations can target "root_item" or any child bone name).
 Built-in animations:
-- "equip": {"time": 0.35, "drop": 14} rises from below when taken in hand (on by default, false = off).
-- "out": {"time": 0.35, "drop": 14} exact opposite of equip (lifts slightly, drops off-screen; on by default when equip is on, false = off). Add optional "when": "<molang>" only if you want it auto-triggered in Bedrock (Bedrock hides unequipped attachables immediately on hotbar switch).
+- "equip": {"time": 0.35, "drop": 26} rises from below off-screen when taken in hand (on by default, false = off).
+- "out": {"time": 0.35, "drop": 26} exact opposite of equip (lifts slightly, drops off-screen; on by default when equip is on, false = off). Add optional "when": "<molang>" only if you want it auto-triggered in Bedrock (Bedrock hides unequipped attachables immediately on hotbar switch).
 - "use": {"duration": 1.2, "animation": "bow", "slowdown": 0.35} adds a cast animation on long press (q.main_hand_item_use_duration > 0.0).
 Custom animations ("animations"): key becomes animation.<id>.<key>. Each entry supports:
 - "view": "first", "third", or "both" (default inferred from _first/_third suffix, else "both").
@@ -580,25 +580,25 @@ export function buildPlayerPreviewAnim(action, length = 0.35) {
 	if (kind.includes('attack')) {
 		rotation = keys([
 			[0, [0, 0, 0]],
-			[d * 0.28, [-95, 18, 0]],
-			[d * 0.62, [-20, -18, 0]],
+			[d * 0.28, [-115, 16, 0]],
+			[d * 0.62, [-24, -18, 0]],
 			[d, [0, 0, 0]]
 		]);
 	} else if (kind.includes('use')) {
 		rotation = keys([
 			[0, [0, 0, 0]],
-			[d * 0.22, [-72, 10, -8]],
-			[d * 0.55, [-78, 12, -4]],
-			[d * 0.8, [-80, 12, -10]],
+			[d * 0.22, [-78, 10, -6]],
+			[d * 0.55, [-84, 12, -4]],
+			[d * 0.8, [-86, 12, -8]],
 			[d * 0.9, [-36, 0, 0]],
 			[d, [0, 0, 0]]
 		]);
 	} else if (kind.includes('equip')) {
-		rotation = keys([[0, [42, 0, 0]], [d * 0.7, [-8, 0, 0]], [d, [0, 0, 0]]]);
+		rotation = keys([[0, [36, 0, 0]], [d * 0.7, [-10, 0, 0]], [d, [0, 0, 0]]]);
 	} else if (kind.includes('out')) {
-		rotation = keys([[0, [0, 0, 0]], [d * 0.3, [-8, 0, 0]], [d, [42, 0, 0]]]);
+		rotation = keys([[0, [0, 0, 0]], [d * 0.3, [-10, 0, 0]], [d, [36, 0, 0]]]);
 	} else {
-		rotation = keys([[0, [-12, 0, 0]], [d, [-12, 0, 0]]]);
+		rotation = keys([[0, [-14, 0, 0]], [d, [-14, 0, 0]]]);
 	}
 	return {
 		format_version: '1.8.0',
@@ -800,7 +800,7 @@ function openItemDialog() {
 
 	dialog = new Dialog({
 		id: 'item_builder',
-		title: 'AI Item Builder v10',
+		title: 'AI Item Builder v11',
 		width: Math.min(720, window.innerWidth - 8),
 		form_first: true,
 		cancel_on_click_outside: false,
