@@ -42,21 +42,242 @@ export function templateCubes(kind, col = {}) {
 	return T[kind] ? T[kind]() : null;
 }
 
-export function normalizeItems(data) {
-	const list = Array.isArray(data) ? data : data.items || [data];
-	const namespace = data.namespace || 'custom';
-	return list.map((it, i) => {
-		const clean = s => String(s).toLowerCase().replace(/[^a-z0-9_]+/g, '_');
-		const id = clean(it.id || `item_${i + 1}`);
-		const kind = it.kind || 'sword';
-		const cubes = it.cubes || templateCubes(kind, it.colors);
-		if (!cubes) throw new Error(`Unknown kind "${kind}". Use: ${Object.keys(STATS).join(', ')} or give "cubes"`);
-		const root = {name: 'root_item', pivot: [0, 0, 0], cubes: cubes.concat(it.extra_cubes || [])};
+const isPlainObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
+const isFiniteNum = v => typeof v === 'number' && Number.isFinite(v);
+const isAnimScalar = v => isFiniteNum(v) || (typeof v === 'string' && v.trim() !== '');
+const isAnimVec3 = v => Array.isArray(v) && v.length === 3 && v.every(isAnimScalar);
+const isVec3Num = v => Array.isArray(v) && v.length === 3 && v.every(isFiniteNum);
+const cleanKey = s => String(s).toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
+const VIEW_COND = {first: 'c.is_first_person', third: '!c.is_first_person'};
+const wrapViewCond = (cond, view) => VIEW_COND[view] ? `(${VIEW_COND[view]}) && (${cond})` : cond;
+
+function normalizeCube(c, label) {
+	if (!isPlainObject(c)) throw new Error(`${label} must be an object`);
+	let from = c.from, to = c.to;
+	if (!isVec3Num(from) && isVec3Num(c.origin) && isVec3Num(c.size)) {
+		from = c.origin.slice();
+		to = [0, 1, 2].map(i => from[i] + c.size[i]);
+	} else if (isVec3Num(from) && !isVec3Num(to) && isVec3Num(c.size)) {
+		to = [0, 1, 2].map(i => from[i] + c.size[i]);
+	}
+	if (!isVec3Num(from) || !isVec3Num(to)) {
+		throw new Error(`${label} needs "from" and "to" (or "origin" and "size") as [x, y, z] numbers`);
+	}
+	return {...c, from: from.slice(), to: to.slice()};
+}
+
+function normalizeBoneList(bones, itemLabel, knownBones, allCubes, depth = 0) {
+	if (!Array.isArray(bones)) throw new Error(`${itemLabel}: "bones" must be an array`);
+	if (depth > 32) throw new Error(`${itemLabel}: bone nesting is deeper than 32 levels`);
+	return bones.map((b, i) => {
+		const bLabel = `${itemLabel}, bone #${i + 1}`;
+		if (!isPlainObject(b)) throw new Error(`${bLabel} must be an object`);
+		const name = cleanKey(b.name || '');
+		if (!name) throw new Error(`${bLabel} needs a valid "name"`);
+		if (knownBones.has(name)) throw new Error(`${itemLabel}: duplicate bone name "${name}"`);
+		knownBones.add(name);
+		if (b.pivot !== undefined && !isVec3Num(b.pivot)) throw new Error(`${itemLabel}, bone "${name}": "pivot" must be [x, y, z] numbers`);
+		if (b.rotation !== undefined && !isVec3Num(b.rotation)) throw new Error(`${itemLabel}, bone "${name}": "rotation" must be [x, y, z] numbers`);
+		const cubes = (b.cubes ?? []).map((cb, ci) => {
+			const norm = normalizeCube(cb, `${itemLabel}, bone "${name}", cube #${ci + 1}`);
+			allCubes.push(norm);
+			return norm;
+		});
+		if (b.cubes !== undefined && !Array.isArray(b.cubes)) throw new Error(`${itemLabel}, bone "${name}": "cubes" must be an array`);
+		const children = b.children ? normalizeBoneList(b.children, itemLabel, knownBones, allCubes, depth + 1) : [];
 		return {
-			...it, id, kind, namespace: clean(it.namespace || namespace),
-			name: it.name || id.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase()),
-			spec: {name: id, bones: [root]}
+			...b,
+			name,
+			pivot: b.pivot ? b.pivot.slice() : [0, 0, 0],
+			rotation: b.rotation ? b.rotation.slice() : [0, 0, 0],
+			cubes,
+			...(children.length ? {children} : {})
 		};
+	});
+}
+
+function validateChannelValue(val, label) {
+	if (isAnimVec3(val)) return {value: val.slice(), maxTime: 0, isKeyframed: false};
+	if (!isPlainObject(val)) {
+		throw new Error(`${label} must be [x, y, z] or a keyframe map like {"0": [0, 0, 0], "0.2": [0, 10, 0]}`);
+	}
+	const entries = Object.entries(val);
+	if (!entries.length) throw new Error(`${label} keyframe map cannot be empty`);
+	const out = {};
+	let maxTime = 0;
+	for (let [ts, kf] of entries) {
+		const t = Number(ts);
+		if (ts.trim() === '' || !Number.isFinite(t) || t < 0) {
+			throw new Error(`${label}: invalid keyframe time "${ts}" (use a number >= 0)`);
+		}
+		maxTime = Math.max(maxTime, t);
+		if (isAnimVec3(kf)) {
+			out[ts] = kf.slice();
+		} else if (isPlainObject(kf)) {
+			if (kf.post === undefined && kf.pre === undefined) {
+				throw new Error(`${label} at ${ts}s: keyframe object needs "post" or "pre" as [x, y, z]`);
+			}
+			if (kf.post !== undefined && !isAnimVec3(kf.post)) throw new Error(`${label} at ${ts}s: "post" must be [x, y, z]`);
+			if (kf.pre !== undefined && !isAnimVec3(kf.pre)) throw new Error(`${label} at ${ts}s: "pre" must be [x, y, z]`);
+			if (kf.lerp_mode !== undefined && !['linear', 'catmullrom', 'step', 'bezier'].includes(kf.lerp_mode)) {
+				throw new Error(`${label} at ${ts}s: unknown lerp_mode "${kf.lerp_mode}" (use linear, catmullrom, step, or bezier)`);
+			}
+			out[ts] = {...kf};
+		} else {
+			throw new Error(`${label} at ${ts}s: keyframe must be [x, y, z] or {"post": [x, y, z], "lerp_mode": "catmullrom"}`);
+		}
+	}
+	return {value: out, maxTime, isKeyframed: true};
+}
+
+function validateAnimConfig(cfg, key, label) {
+	if (cfg === undefined || cfg === false) return;
+	if (cfg === true && key === 'out') return;
+	if (!isPlainObject(cfg)) throw new Error(`${label}: "${key}" must be an object or false`);
+	const tKey = key === 'use' ? 'duration' : 'time';
+	if (cfg[tKey] !== undefined && (!isFiniteNum(cfg[tKey]) || cfg[tKey] <= 0)) {
+		throw new Error(`${label}: "${key}.${tKey}" must be a number > 0`);
+	}
+	if (key !== 'use' && cfg.drop !== undefined && !isFiniteNum(cfg.drop)) {
+		throw new Error(`${label}: "${key}.drop" must be a finite number`);
+	}
+	if (key === 'use' && cfg.slowdown !== undefined && (!isFiniteNum(cfg.slowdown) || cfg.slowdown < 0 || cfg.slowdown > 1)) {
+		throw new Error(`${label}: "use.slowdown" must be a number between 0 and 1`);
+	}
+	if (key === 'use' && cfg.animation !== undefined && (typeof cfg.animation !== 'string' || !cfg.animation.trim())) {
+		throw new Error(`${label}: "use.animation" must be a non-empty string`);
+	}
+	if (key === 'out' && cfg.when !== undefined && (typeof cfg.when !== 'string' || !cfg.when.trim())) {
+		throw new Error(`${label}: "out.when" must be a non-empty Molang string`);
+	}
+}
+
+export function parseCustomAnimations(item) {
+	const raw = item.animations;
+	if (raw === undefined || raw === null) return [];
+	const itemLabel = `Item "${item.id}"`;
+	if (!isPlainObject(raw)) throw new Error(`${itemLabel}: "animations" must be an object`);
+	const knownBones = item.bone_names instanceof Set ? item.bone_names : new Set(['root_item']);
+	const RESERVED_CTRL = new Set(['use_control', 'out_control']);
+	const list = [];
+	const seen = new Set();
+	for (let [rawKey, def] of Object.entries(raw)) {
+		const stripped = rawKey.replace(/^animation\.[^.]+\./, '').replace(/^animation\./, '');
+		const key = cleanKey(stripped);
+		if (!key) throw new Error(`${itemLabel}: animation key "${rawKey}" is invalid`);
+		if (RESERVED_CTRL.has(key) || key.endsWith('_control')) throw new Error(`${itemLabel}: animation name "${key}" is reserved`);
+		if (seen.has(key)) throw new Error(`${itemLabel}: duplicate animation name "${key}"`);
+		seen.add(key);
+		const aLabel = `${itemLabel}, animation "${key}"`;
+		if (!isPlainObject(def)) throw new Error(`${aLabel} must be an object`);
+		if (!isPlainObject(def.bones) || !Object.keys(def.bones).length) {
+			throw new Error(`${aLabel} needs a non-empty "bones" object (known bones: ${[...knownBones].join(', ')})`);
+		}
+		let loop = def.loop;
+		if (loop === 'once') loop = false;
+		else if (loop === 'loop') loop = true;
+		if (loop !== undefined && typeof loop !== 'boolean' && loop !== 'hold_on_last_frame') {
+			throw new Error(`${aLabel}: "loop" must be true, false, or "hold_on_last_frame"`);
+		}
+		let len = def.animation_length ?? def.length;
+		if (len !== undefined && (!isFiniteNum(len) || len <= 0)) {
+			throw new Error(`${aLabel}: "length" / "animation_length" must be a number > 0`);
+		}
+		let view = def.view;
+		if (view === undefined) {
+			view = key.endsWith('_first') ? 'first' : key.endsWith('_third') ? 'third' : 'both';
+		} else if (!['first', 'third', 'both'].includes(view)) {
+			throw new Error(`${aLabel}: "view" must be "first", "third", or "both"`);
+		}
+		let when = def.when;
+		if (when !== undefined) {
+			if (typeof when !== 'string' || !when.trim()) throw new Error(`${aLabel}: "when" must be a non-empty Molang string`);
+			when = when.trim();
+		}
+		let blend = def.blend_transition;
+		if (blend !== undefined && (!isFiniteNum(blend) || blend < 0)) {
+			throw new Error(`${aLabel}: "blend_transition" must be a number >= 0`);
+		}
+		if (def.controller !== undefined && typeof def.controller !== 'boolean') {
+			throw new Error(`${aLabel}: "controller" must be true or false`);
+		}
+		const bones = {};
+		let maxTime = 0, anyKeyframed = false;
+		for (let [rawBone, channels] of Object.entries(def.bones)) {
+			const bName = cleanKey(rawBone);
+			if (!bName || !knownBones.has(bName)) {
+				throw new Error(`${aLabel}: unknown bone "${rawBone}". Known bones: ${[...knownBones].join(', ')}`);
+			}
+			if (!isPlainObject(channels)) throw new Error(`${aLabel}, bone "${bName}" must be an object`);
+			const validChannels = {};
+			for (let [ch, val] of Object.entries(channels)) {
+				if (!['position', 'rotation', 'scale'].includes(ch)) {
+					throw new Error(`${aLabel}, bone "${bName}": unknown channel "${ch}" (use position, rotation, or scale)`);
+				}
+				const parsed = validateChannelValue(val, `${aLabel}, bone "${bName}", "${ch}"`);
+				validChannels[ch] = parsed.value;
+				maxTime = Math.max(maxTime, parsed.maxTime);
+				if (parsed.isKeyframed) anyKeyframed = true;
+			}
+			if (!Object.keys(validChannels).length) {
+				throw new Error(`${aLabel}, bone "${bName}" needs at least one channel (position, rotation, or scale)`);
+			}
+			bones[bName] = validChannels;
+		}
+		const anim = {bones};
+		if (loop !== undefined) anim.loop = loop;
+		if (len !== undefined) anim.animation_length = len;
+		else if (anyKeyframed && maxTime > 0) anim.animation_length = maxTime;
+		const useController = when ? (def.controller ?? loop !== true) : false;
+		list.push({key, name: `animation.${item.id}.${key}`, view, when, blend_transition: blend, useController, anim});
+	}
+	return list;
+}
+
+export function normalizeItems(data) {
+	if (!isPlainObject(data) && !Array.isArray(data)) {
+		throw new Error('JSON must be an item object, an array of items, or {"namespace": "...", "items": [...]}');
+	}
+	const list = Array.isArray(data) ? data : data.items || [data];
+	if (!Array.isArray(list) || !list.length) throw new Error('"items" must be a non-empty array');
+	const namespace = cleanKey(data.namespace || 'custom') || 'custom';
+	return list.map((it, i) => {
+		if (!isPlainObject(it)) throw new Error(`Item #${i + 1} must be an object`);
+		const id = cleanKey(it.id || `item_${i + 1}`) || `item_${i + 1}`;
+		const itemLabel = `Item "${id}"`;
+		const kind = it.kind || 'sword';
+		const hasBones = Array.isArray(it.bones) && it.bones.length > 0;
+		const rawCubes = it.cubes !== undefined ? it.cubes : (kind === 'custom' && hasBones ? [] : templateCubes(kind, it.colors));
+		if (!Array.isArray(rawCubes)) {
+			throw new Error(`${itemLabel}: unknown kind "${kind}". Use: ${Object.keys(STATS).join(', ')}, "custom" (with "bones"), or give "cubes"`);
+		}
+		if (it.extra_cubes !== undefined && !Array.isArray(it.extra_cubes)) {
+			throw new Error(`${itemLabel}: "extra_cubes" must be an array`);
+		}
+		if (it.hold !== undefined && !isPlainObject(it.hold)) throw new Error(`${itemLabel}: "hold" must be an object`);
+		validateAnimConfig(it.equip, 'equip', itemLabel);
+		validateAnimConfig(it.out, 'out', itemLabel);
+		validateAnimConfig(it.use, 'use', itemLabel);
+
+		const allCubes = [];
+		const baseCubes = rawCubes.concat(it.extra_cubes || []).map((cb, ci) => {
+			const norm = normalizeCube(cb, `${itemLabel}, cube #${ci + 1}`);
+			allCubes.push(norm);
+			return norm;
+		});
+		const boneNames = new Set(['root_item']);
+		const children = it.bones !== undefined ? normalizeBoneList(it.bones, itemLabel, boneNames, allCubes) : [];
+		if (!allCubes.length) throw new Error(`${itemLabel} has no cubes`);
+		const root = {name: 'root_item', pivot: [0, 0, 0], cubes: baseCubes, ...(children.length ? {children} : {})};
+		const item = {
+			...it, id, kind, namespace: cleanKey(it.namespace || namespace) || 'custom',
+			name: it.name || id.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase()),
+			spec: {name: id, bones: [root]},
+			all_cubes: allCubes,
+			bone_names: boneNames
+		};
+		item.custom_animations = parseCustomAnimations(item);
+		return item;
 	});
 }
 
@@ -64,18 +285,31 @@ export function normalizeItems(data) {
 const DOWN = [0.64, 0.6, 0.48];
 const drop = n => DOWN.map(v => Math.round(v * n * 100) / 100);
 const keys = list => Object.fromEntries(list.map(([t, v]) => [t.toFixed(2), v]));
-// Equip is on unless "equip": false. Use (cast) only when the item has "use"
-const equipOf = item => item.equip !== false && {time: 0.35, drop: 14, ...item.equip};
+// Equip and Out (opposite of Equip) are on unless set to false. Use (cast) only when the item has "use"
+const equipOf = item => item.equip !== false && {time: 0.35, drop: 14, ...(isPlainObject(item.equip) ? item.equip : {})};
+export const outOf = item => {
+	if (item.out === false) return false;
+	if (item.out === undefined) return equipOf(item);
+	const base = equipOf(item) || {time: 0.35, drop: 14};
+	return {...base, ...(isPlainObject(item.out) ? item.out : {})};
+};
 const useOf = item => item.use && {duration: 1.2, animation: 'bow', slowdown: 0.35, ...item.use};
 
 export function extraAnimations(item) {
 	const animations = {};
-	const equip = equipOf(item), use = useOf(item);
+	const equip = equipOf(item), out = outOf(item), use = useOf(item);
 	if (equip) {
 		const t = equip.time;
 		// rises from below, goes a bit too high, settles
 		animations[`animation.${item.id}.equip_first`] = {loop: 'hold_on_last_frame', animation_length: t, bones: {root_item: {
 			position: keys([[0, drop(equip.drop)], [t * 0.7, drop(-1.2)], [t, [0, 0, 0]]])
+		}}};
+	}
+	if (out) {
+		const t = out.time;
+		// exact opposite of equip_first: lifts slightly, then drops off-screen
+		animations[`animation.${item.id}.out_first`] = {loop: 'hold_on_last_frame', animation_length: t, bones: {root_item: {
+			position: keys([[0, [0, 0, 0]], [t * 0.3, drop(-1.2)], [t, drop(out.drop)]])
 		}}};
 	}
 	if (use) {
@@ -90,23 +324,62 @@ export function extraAnimations(item) {
 			rotation: keys([[0, [0, 0, 0]], [d * 0.25, [-35, 0, 0]], [d * 0.5, [-35, 0, 8]], [d * 0.75, [-35, 0, -8]], [d * 0.9, [20, 0, 0]], [d, [0, 0, 0]]])
 		}}};
 	}
+	for (let ca of (item.custom_animations || parseCustomAnimations(item))) {
+		animations[ca.name] = ca.anim;
+	}
 	return animations;
 }
 
-// Restarts the cast from frame 0 every time the player starts using the item
-function useController(item) {
-	const using = 'q.main_hand_item_use_duration > 0.0';
-	return {format_version: '1.10.0', animation_controllers: {[`controller.animation.${item.id}.use`]: {
-		initial_state: 'default',
-		states: {
-			default: {transitions: [{using}]},
-			using: {
-				animations: [{use_first: 'c.is_first_person'}, {use_third: '!c.is_first_person'}],
-				blend_transition: 0.1,
-				transitions: [{default: `!(${using})`}]
+// Controllers restart one-shot animations from frame 0 whenever their condition turns true
+export function animationControllers(item) {
+	const controllers = {};
+	const {id} = item;
+	if (useOf(item)) {
+		const using = 'q.main_hand_item_use_duration > 0.0';
+		controllers[`controller.animation.${id}.use`] = {
+			initial_state: 'default',
+			states: {
+				default: {transitions: [{using}]},
+				using: {
+					animations: [{use_first: 'c.is_first_person'}, {use_third: '!c.is_first_person'}],
+					blend_transition: 0.1,
+					transitions: [{default: `!(${using})`}]
+				}
 			}
-		}
-	}}};
+		};
+	}
+	const custom = item.custom_animations || parseCustomAnimations(item);
+	const out = outOf(item);
+	if (out && out.when && !custom.some(a => a.key === 'out_first')) {
+		const cond = wrapViewCond(out.when, 'first');
+		controllers[`controller.animation.${id}.out`] = {
+			initial_state: 'default',
+			states: {
+				default: {transitions: [{active: cond}]},
+				active: {
+					animations: ['out_first'],
+					blend_transition: 0.05,
+					transitions: [{default: `!(${cond})`}]
+				}
+			}
+		};
+	}
+	for (let ca of custom) {
+		if (!ca.useController) continue;
+		const cond = wrapViewCond(ca.when, ca.view);
+		controllers[`controller.animation.${id}.${ca.key}`] = {
+			initial_state: 'default',
+			states: {
+				default: {transitions: [{active: cond}]},
+				active: {
+					animations: [ca.key],
+					blend_transition: ca.blend_transition ?? 0.1,
+					transitions: [{default: `!(${cond})`}]
+				}
+			}
+		};
+	}
+	return Object.keys(controllers).length ? {format_version: '1.10.0', animation_controllers: controllers} : null;
 }
 
 export function holdAnimations(item) {
@@ -122,7 +395,7 @@ export function holdAnimations(item) {
 // Opens the item as a Bedrock project with binding and hold animations
 function openItem(item) {
 	const {model} = buildModelFromSpec(item.spec);
-	paintModel(model, item.spec.bones[0].cubes, item);
+	paintModel(model, item.all_cubes || item.spec.bones[0].cubes, item);
 	item.png = model.textures[0].source.split(',')[1];
 	Codecs.project.load(model, {path: item.id + '.bbmodel', no_file: true});
 	Formats.bedrock.convertTo();
@@ -131,8 +404,8 @@ function openItem(item) {
 	AnimationCodec.codecs.bedrock.loadFile({path: '', json: holdAnimations(item)});
 }
 
-// action: 'equip' or 'use' plays on top of the hold pose
-function preview(item, view, action) {
+// action: 'equip', 'out', 'use', or any custom animation key plays on top of the hold pose
+function preview(item, view, action, rawKey) {
 	openItem(item);
 	Modes.options.animate.select();
 	const select = BarItems.bedrock_animation_mode;
@@ -140,14 +413,16 @@ function preview(item, view, action) {
 	select.onChange.call(select);
 	const anim = Animation.all.find(a => a.name.endsWith(`${view}_person_hold`));
 	if (anim) anim.select();
-	const extra = action && Animation.all.find(a => a.name.endsWith(`.${action}_${view}`));
+	const target = rawKey || (action && `${action}_${view}`);
+	const extra = target && (Animation.all.find(a => a.name.endsWith(`.${target}`)) || (action && Animation.all.find(a => a.name.endsWith(`.${action}`))));
 	if (extra) {
 		extra.select();
 		if (anim) anim.playing = true;
 		Timeline.setTime(0);
 		Timeline.start();
-	} else if (action) {
-		Blockbench.showQuickMessage(`This item has no "${action}" animation`, 3000);
+		Blockbench.showQuickMessage(`Playing: ${extra.name.split('.').pop()}`, 2000);
+	} else if (target) {
+		Blockbench.showQuickMessage(`This item has no "${target}" animation`, 3000);
 	}
 	Animator.preview();
 }
@@ -181,7 +456,7 @@ function behaviorItem(item) {
 	}};
 }
 
-function attachable(item) {
+export function attachable(item) {
 	const {id} = item;
 	const animations = {first_person_hold: `animation.${id}.first_person_hold`, third_person_hold: `animation.${id}.third_person_hold`};
 	const animate = [{first_person_hold: 'c.is_first_person'}, {third_person_hold: '!c.is_first_person'}];
@@ -189,11 +464,32 @@ function attachable(item) {
 		animations.equip_first = `animation.${id}.equip_first`;
 		animate.push({equip_first: 'c.is_first_person'});
 	}
+	const custom = item.custom_animations || parseCustomAnimations(item);
+	const out = outOf(item);
+	if (out) {
+		// Registered without auto-playing so it doesn't hide the held item; only auto-runs when "out.when" is set
+		animations.out_first = `animation.${id}.out_first`;
+		if (out.when && !custom.some(a => a.key === 'out_first')) {
+			animations.out_control = `controller.animation.${id}.out`;
+			animate.push('out_control');
+		}
+	}
 	if (useOf(item)) {
 		animations.use_first = `animation.${id}.use_first`;
 		animations.use_third = `animation.${id}.use_third`;
 		animations.use_control = `controller.animation.${id}.use`;
 		animate.push('use_control');
+	}
+	for (let ca of custom) {
+		animations[ca.key] = ca.name;
+		if (!ca.when) continue;
+		if (ca.useController) {
+			const ctrlKey = `${ca.key}_control`;
+			animations[ctrlKey] = `controller.animation.${id}.${ca.key}`;
+			animate.push(ctrlKey);
+		} else {
+			animate.push({[ca.key]: wrapViewCond(ca.when, ca.view)});
+		}
 	}
 	return {format_version: '1.10.0', 'minecraft:attachable': {description: {
 		identifier: `${item.namespace}:${id}`,
@@ -217,7 +513,8 @@ function exportAddon(items) {
 		RP.file(`textures/models/${item.id}.png`, item.png, {base64: true});
 		RP.file(`textures/items/${item.id}.png`, paintIcon(item), {base64: true});
 		RP.file(`animations/${item.id}.animation.json`, J(holdAnimations(item)));
-		if (useOf(item)) RP.file(`animation_controllers/${item.id}.animation_controllers.json`, J(useController(item)));
+		const controllers = animationControllers(item);
+		if (controllers) RP.file(`animation_controllers/${item.id}.animation_controllers.json`, J(controllers));
 		RP.file(`attachables/${item.id}.attachable.json`, J(attachable(item)));
 		BP.file(`items/${item.id}.item.json`, J(behaviorItem(item)));
 		textures[item.id] = {textures: `textures/items/${item.id}`};
@@ -245,15 +542,33 @@ const EXAMPLE = J({namespace: 'myaddon', items: Object.keys(STATS).map(kind => (
 ))});
 let last_text = EXAMPLE;
 let selected = 0;
+let selected_anim = 0;
 
 const AI_PROMPT = `Reply with only JSON for a Minecraft Bedrock item builder:
 {"namespace": "myaddon", "items": [{"id": "frost_sword", "kind": "sword", "damage": 8, "durability": 500, "detail": 2,
-"colors": {"main": "#1f6fd6", "tip": "#9ff3ff", "handle": "#6b4423", "accent": "#c9a227", "gem": "#e0245e"}}]}
-kind: ${Object.keys(STATS).join(', ')}. detail: 1, 2 or 4.
+"colors": {"main": "#1f6fd6", "tip": "#9ff3ff", "handle": "#6b4423", "accent": "#c9a227", "gem": "#e0245e"},
+"equip": {"time": 0.35, "drop": 14}, "out": {"time": 0.35, "drop": 14},
+"use": {"duration": 1.2, "animation": "bow", "slowdown": 0.35},
+"animations": {
+  "attack_first": {"view": "first", "when": "variable.attack_time > 0.0", "loop": false, "length": 0.3, "blend_transition": 0.05,
+    "bones": {"root_item": {"rotation": {"0": [0, 0, 0], "0.1": [-45, 0, 15], "0.3": [0, 0, 0]}, "position": {"0": [0, 0, 0], "0.1": [0, 0, -2], "0.3": [0, 0, 0]}}}},
+  "idle_spin": {"view": "both", "when": "1", "loop": true,
+    "bones": {"orb": {"rotation": [0, "q.life_time * 90", 0]}}}
+}}]}
+kind: ${Object.keys(STATS).join(', ')} (or "custom" with "bones"). detail: 1, 2 or 4.
 Own 2D icon: "icon": {"palette": {"a": "#ff0000"}, "rows": [16 strings of 16 chars, "." = empty]}.
 Own model texture: "texture": {"palette": {"a": "#ffffff"}, "blade": {"east": ["a..", ".a."], "west": ["a.."]}}. Keys are cube names, faces are north, south, east, west, up, down or all; rows repeat, "." keeps auto shading.
-For a custom shape add "cubes" (or "extra_cubes"): [{"name": "blade", "from": [-0.5, 6, -2], "to": [0.5, 20, 2], "paint": "#cccccc", "material": "metal"}].
-Animations: "equip": {"time": 0.35, "drop": 14} rises from below when taken in hand (on by default, false = off). "use": {"duration": 1.2, "animation": "bow", "slowdown": 0.35} adds a cast animation on long press.
+Custom shape: "cubes" (replaces template) or "extra_cubes" (adds to template): [{"name": "blade", "from": [-0.5, 6, -2], "to": [0.5, 20, 2], "paint": "#cccccc", "material": "metal"}].
+Moving sub-parts: add "bones": [{"name": "orb", "pivot": [0, 27, 0], "cubes": [...], "children": [...]}] (child bones under "root_item"; animations can target "root_item" or any child bone name).
+Built-in animations:
+- "equip": {"time": 0.35, "drop": 14} rises from below when taken in hand (on by default, false = off).
+- "out": {"time": 0.35, "drop": 14} exact opposite of equip (lifts slightly, drops off-screen; on by default when equip is on, false = off). Add optional "when": "<molang>" only if you want it auto-triggered in Bedrock (Bedrock hides unequipped attachables immediately on hotbar switch).
+- "use": {"duration": 1.2, "animation": "bow", "slowdown": 0.35} adds a cast animation on long press (q.main_hand_item_use_duration > 0.0).
+Custom animations ("animations"): key becomes animation.<id>.<key>. Each entry supports:
+- "view": "first", "third", or "both" (default inferred from _first/_third suffix, else "both").
+- "when": optional Molang trigger (e.g. "variable.attack_time > 0.0", "q.is_sneaking", "q.is_sprinting", "q.modified_move_speed > 0.1", "1"). Omit "when" to export/preview without auto-playing.
+- "loop": true, false, or "hold_on_last_frame". "length": seconds (> 0, auto-detected from keyframes if omitted). "blend_transition": seconds (>= 0). "controller": true/false (defaults to true for one-shot with "when", false for loop:true).
+- "bones": {<bone_name>: {"position"|"rotation"|"scale": [x,y,z] (numbers or Molang strings) OR {"0": [x,y,z], "0.2": {"post": [x,y,z], "lerp_mode": "catmullrom"}}}}.
 Put several objects in "items" to get several items in one addon.
 Y is up, the hand grips around y = 1, keep X centred, use whole number sizes. material: metal, wood, leather, gem.`;
 
@@ -288,7 +603,8 @@ function openItemDialog() {
 		try {
 			const items = normalizeItems(parseSpecText(last_text).spec);
 			const cubes = items.reduce((n, item) => n + buildModelFromSpec(item.spec, undefined, {dry: true}).stats.cubes, 0);
-			show([`\u2714 Ready: ${items.length} item(s), ${cubes} cubes`], 'ok');
+			const anims = items.reduce((n, item) => n + item.custom_animations.length, 0);
+			show([`\u2714 Ready: ${items.length} item(s), ${cubes} cubes${anims ? `, ${anims} custom anim(s)` : ''}`], 'ok');
 			return items;
 		} catch (err) {
 			show(['\u2716 ' + err.message], 'error');
@@ -326,11 +642,18 @@ function openItemDialog() {
 			if (setText(String(files[0].content)) && and_build) run(build);
 		});
 	}
+	function previewCustom(item, step = 0) {
+		const list = item.custom_animations || [];
+		if (!list.length) return Blockbench.showQuickMessage('No custom "animations" in this item JSON', 3000);
+		selected_anim = (selected_anim % list.length + step + list.length) % list.length;
+		const ca = list[selected_anim];
+		preview(item, ca.view === 'third' ? 'third' : 'first', ca.key, ca.key);
+	}
 	const row = (buttons, click) => ({type: 'buttons', buttons, click});
 
 	dialog = new Dialog({
 		id: 'item_builder',
-		title: 'AI Item Builder v8',
+		title: 'AI Item Builder v9',
 		width: Math.min(720, window.innerWidth - 8),
 		form_first: true,
 		cancel_on_click_outside: false,
@@ -355,8 +678,13 @@ function openItemDialog() {
 			preview_tools: row(['1st Person', '3rd Person', 'Hold on Player'], i => run(items => (
 				i == 2 ? holdOnPlayer(current(items)) : preview(current(items), i ? 'third' : 'first')
 			))),
-			action_tools: row(['Play Equip', 'Play Use (1st)', 'Play Use (3rd)'], i => run(items => (
-				preview(current(items), i == 2 ? 'third' : 'first', i ? 'use' : 'equip')
+			action_tools: row(['Play Equip', 'Play Out', 'Play Use (1st)', 'Play Use (3rd)'], i => run(items => {
+				if (i == 0) return preview(current(items), 'first', 'equip');
+				if (i == 1) return preview(current(items), 'first', 'out');
+				return preview(current(items), i == 3 ? 'third' : 'first', 'use');
+			})),
+			custom_anim_tools: row(['\u25c0 Anim', 'Play Custom Anim', 'Anim \u25b6'], i => run(items => (
+				previewCustom(current(items), i == 0 ? -1 : i == 2 ? 1 : 0)
 			))),
 		},
 		buttons: ['Build', 'dialog.cancel'],
