@@ -60,12 +60,62 @@ export function normalizeItems(data) {
 	});
 }
 
+// Screen "down" for the first person hold bone, as a Blockbench position keyframe
+const DOWN = [0.64, 0.6, 0.48];
+const drop = n => DOWN.map(v => Math.round(v * n * 100) / 100);
+const keys = list => Object.fromEntries(list.map(([t, v]) => [t.toFixed(2), v]));
+// Equip is on unless "equip": false. Use (cast) only when the item has "use"
+const equipOf = item => item.equip !== false && {time: 0.35, drop: 14, ...item.equip};
+const useOf = item => item.use && {duration: 1.2, animation: 'bow', slowdown: 0.35, ...item.use};
+
+export function extraAnimations(item) {
+	const animations = {};
+	const equip = equipOf(item), use = useOf(item);
+	if (equip) {
+		const t = equip.time;
+		// rises from below, goes a bit too high, settles
+		animations[`animation.${item.id}.equip_first`] = {loop: 'hold_on_last_frame', animation_length: t, bones: {root_item: {
+			position: keys([[0, drop(equip.drop)], [t * 0.7, drop(-1.2)], [t, [0, 0, 0]]])
+		}}};
+	}
+	if (use) {
+		const d = use.duration;
+		// raise, charge with a growing shake, then push forward
+		animations[`animation.${item.id}.use_first`] = {loop: 'hold_on_last_frame', animation_length: d, bones: {root_item: {
+			position: keys([[0, [0, 0, 0]], [d * 0.2, drop(-3)], [d * 0.8, drop(-3.5)], [d * 0.9, drop(-1)], [d, [0, 0, 0]]]),
+			rotation: keys([[0, [0, 0, 0]], [d * 0.2, [-10, 0, 0]], [d * 0.35, [-10, 0, 4]], [d * 0.5, [-10, 0, -5]],
+				[d * 0.65, [-12, 0, 6]], [d * 0.8, [-14, 0, -7]], [d * 0.9, [18, 0, 0]], [d, [0, 0, 0]]])
+		}}};
+		animations[`animation.${item.id}.use_third`] = {loop: 'hold_on_last_frame', animation_length: d, bones: {root_item: {
+			rotation: keys([[0, [0, 0, 0]], [d * 0.25, [-35, 0, 0]], [d * 0.5, [-35, 0, 8]], [d * 0.75, [-35, 0, -8]], [d * 0.9, [20, 0, 0]], [d, [0, 0, 0]]])
+		}}};
+	}
+	return animations;
+}
+
+// Restarts the cast from frame 0 every time the player starts using the item
+function useController(item) {
+	const using = 'q.main_hand_item_use_duration > 0.0';
+	return {format_version: '1.10.0', animation_controllers: {[`controller.animation.${item.id}.use`]: {
+		initial_state: 'default',
+		states: {
+			default: {transitions: [{using}]},
+			using: {
+				animations: [{use_first: 'c.is_first_person'}, {use_third: '!c.is_first_person'}],
+				blend_transition: 0.1,
+				transitions: [{default: `!(${using})`}]
+			}
+		}
+	}}};
+}
+
 export function holdAnimations(item) {
 	const animations = {};
 	for (let [key, view] of [['first', 'first_person_hold'], ['third', 'third_person_hold']]) {
 		const bone = {...HOLD[key], ...(item.hold && item.hold[key])};
 		animations[`animation.${item.id}.${view}`] = {loop: true, bones: {root_item: bone}};
 	}
+	Object.assign(animations, extraAnimations(item));
 	return {format_version: '1.8.0', animations};
 }
 
@@ -81,7 +131,8 @@ function openItem(item) {
 	AnimationCodec.codecs.bedrock.loadFile({path: '', json: holdAnimations(item)});
 }
 
-function preview(item, view) {
+// action: 'equip' or 'use' plays on top of the hold pose
+function preview(item, view, action) {
 	openItem(item);
 	Modes.options.animate.select();
 	const select = BarItems.bedrock_animation_mode;
@@ -89,6 +140,15 @@ function preview(item, view) {
 	select.onChange.call(select);
 	const anim = Animation.all.find(a => a.name.endsWith(`${view}_person_hold`));
 	if (anim) anim.select();
+	const extra = action && Animation.all.find(a => a.name.endsWith(`.${action}_${view}`));
+	if (extra) {
+		extra.select();
+		if (anim) anim.playing = true;
+		Timeline.setTime(0);
+		Timeline.start();
+	} else if (action) {
+		Blockbench.showQuickMessage(`This item has no "${action}" animation`, 3000);
+	}
 	Animator.preview();
 }
 
@@ -110,6 +170,11 @@ function behaviorItem(item) {
 			{speed: item.speed || 8, block: {tags: `query.any_tag('${tag}')`}}
 		))};
 	}
+	const use = useOf(item);
+	if (use) {
+		components['minecraft:use_modifiers'] = {use_duration: use.duration, movement_modifier: use.slowdown};
+		components['minecraft:use_animation'] = use.animation;
+	}
 	return {format_version: '1.20.50', 'minecraft:item': {
 		description: {identifier: `${item.namespace}:${item.id}`, menu_category: {category: 'equipment'}},
 		components
@@ -118,13 +183,25 @@ function behaviorItem(item) {
 
 function attachable(item) {
 	const {id} = item;
+	const animations = {first_person_hold: `animation.${id}.first_person_hold`, third_person_hold: `animation.${id}.third_person_hold`};
+	const animate = [{first_person_hold: 'c.is_first_person'}, {third_person_hold: '!c.is_first_person'}];
+	if (equipOf(item)) {
+		animations.equip_first = `animation.${id}.equip_first`;
+		animate.push({equip_first: 'c.is_first_person'});
+	}
+	if (useOf(item)) {
+		animations.use_first = `animation.${id}.use_first`;
+		animations.use_third = `animation.${id}.use_third`;
+		animations.use_control = `controller.animation.${id}.use`;
+		animate.push('use_control');
+	}
 	return {format_version: '1.10.0', 'minecraft:attachable': {description: {
 		identifier: `${item.namespace}:${id}`,
 		materials: {default: 'entity_alphatest', enchanted: 'entity_alphatest_glint'},
 		textures: {default: `textures/models/${id}`, enchanted: 'textures/misc/enchanted_item_glint'},
 		geometry: {default: `geometry.${id}`},
-		animations: {first_person_hold: `animation.${id}.first_person_hold`, third_person_hold: `animation.${id}.third_person_hold`},
-		scripts: {animate: [{first_person_hold: 'c.is_first_person'}, {third_person_hold: '!c.is_first_person'}]},
+		animations,
+		scripts: {animate},
 		render_controllers: ['controller.render.item_default']
 	}}};
 }
@@ -140,6 +217,7 @@ function exportAddon(items) {
 		RP.file(`textures/models/${item.id}.png`, item.png, {base64: true});
 		RP.file(`textures/items/${item.id}.png`, paintIcon(item), {base64: true});
 		RP.file(`animations/${item.id}.animation.json`, J(holdAnimations(item)));
+		if (useOf(item)) RP.file(`animation_controllers/${item.id}.animation_controllers.json`, J(useController(item)));
 		RP.file(`attachables/${item.id}.attachable.json`, J(attachable(item)));
 		BP.file(`items/${item.id}.item.json`, J(behaviorItem(item)));
 		textures[item.id] = {textures: `textures/items/${item.id}`};
@@ -166,6 +244,7 @@ const EXAMPLE = J({namespace: 'myaddon', items: Object.keys(STATS).map(kind => (
 	{id: `ruby_${kind}`, kind, colors: {main: '#e0245e', tip: '#ff9ac0', accent: '#f5c542'}}
 ))});
 let last_text = EXAMPLE;
+let selected = 0;
 
 const AI_PROMPT = `Reply with only JSON for a Minecraft Bedrock item builder:
 {"namespace": "myaddon", "items": [{"id": "frost_sword", "kind": "sword", "damage": 8, "durability": 500, "detail": 2,
@@ -174,6 +253,8 @@ kind: ${Object.keys(STATS).join(', ')}. detail: 1, 2 or 4.
 Own 2D icon: "icon": {"palette": {"a": "#ff0000"}, "rows": [16 strings of 16 chars, "." = empty]}.
 Own model texture: "texture": {"palette": {"a": "#ffffff"}, "blade": {"east": ["a..", ".a."], "west": ["a.."]}}. Keys are cube names, faces are north, south, east, west, up, down or all; rows repeat, "." keeps auto shading.
 For a custom shape add "cubes" (or "extra_cubes"): [{"name": "blade", "from": [-0.5, 6, -2], "to": [0.5, 20, 2], "paint": "#cccccc", "material": "metal"}].
+Animations: "equip": {"time": 0.35, "drop": 14} rises from below when taken in hand (on by default, false = off). "use": {"duration": 1.2, "animation": "bow", "slowdown": 0.35} adds a cast animation on long press.
+Put several objects in "items" to get several items in one addon.
 Y is up, the hand grips around y = 1, keep X centred, use whole number sizes. material: metal, wood, leather, gem.`;
 
 // Loads Blockbench's Bedrock player, puts the item in its right hand and plays the hold pose
@@ -227,7 +308,14 @@ function openItemDialog() {
 			if (err) Blockbench.showQuickMessage(err.message, 5000);
 		});
 	}
-	const build = items => openItem(items[0]);
+	const current = items => items[selected % items.length];
+	const build = items => openItem(current(items));
+	function change(step) {
+		const items = check();
+		if (!items) return;
+		selected = (selected % items.length + step + items.length) % items.length;
+		show([`Item ${selected + 1}/${items.length}: ${items[selected].name}`], 'ok');
+	}
 	async function paste(and_build) {
 		const text = await readClipboardText();
 		if (!text) return Blockbench.showQuickMessage('Long-press the box and choose Paste', 3000);
@@ -242,7 +330,7 @@ function openItemDialog() {
 
 	dialog = new Dialog({
 		id: 'item_builder',
-		title: 'AI Item Builder v7',
+		title: 'AI Item Builder v8',
 		width: Math.min(720, window.innerWidth - 8),
 		form_first: true,
 		cancel_on_click_outside: false,
@@ -263,8 +351,12 @@ function openItemDialog() {
 				else Clipbench.setText(`Fix this item JSON. Problem: ${status.textContent}\n\n${getText()}`);
 				Blockbench.showQuickMessage('Copied', 1500);
 			}),
+			item_tools: row(['\u25c0 Previous Item', 'Next Item \u25b6'], i => change(i ? 1 : -1)),
 			preview_tools: row(['1st Person', '3rd Person', 'Hold on Player'], i => run(items => (
-				i == 2 ? holdOnPlayer(items[0]) : preview(items[0], i ? 'third' : 'first')
+				i == 2 ? holdOnPlayer(current(items)) : preview(current(items), i ? 'third' : 'first')
+			))),
+			action_tools: row(['Play Equip', 'Play Use (1st)', 'Play Use (3rd)'], i => run(items => (
+				preview(current(items), i == 2 ? 'third' : 'first', i ? 'use' : 'equip')
 			))),
 		},
 		buttons: ['Build', 'dialog.cancel'],
